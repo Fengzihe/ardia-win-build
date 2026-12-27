@@ -1,0 +1,187 @@
+name: Ardia Windows x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ARDIA_REF: ef7bff6c09144d1f167bc663d1ddce2e7ed8a52d
+  GIT_CONFIG_COUNT: "2"
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: "false"
+  GIT_CONFIG_KEY_1: core.longpaths
+  GIT_CONFIG_VALUE_1: "true"
+  PYTHONUTF8: "1"
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 300
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_RELEASE_STRIP: none
+      CARGO_PROFILE_RELEASE_LTO: "false"
+    steps:
+      - name: Check out Ardia desktop sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ardia-browser/ardia
+          ref: ${{ env.ARDIA_REF }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Cargo.toml
+            /Cargo.lock
+            /rust-toolchain.toml
+            /version.env
+            /crates/
+            /third_party/
+            /packages/core-rs/
+            /packages/core/src/
+            /apps/browser/official-plugins.json
+            /engine/chromium/src/chrome/browser/ardia/
+            /engine/ardiacore/src/ardia/core/
+            /engine/ardiacore-desktop/src/ardia/desktop/renderer/
+            /scripts/windows/
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Prepare pinned Rust toolchains and MSVC target
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($dir in @('.', 'packages/core-rs')) {
+            Push-Location $dir
+            try {
+              rustc --version
+              if ($LASTEXITCODE) { throw "Rust setup failed in $dir" }
+              rustup target add $env:TARGET
+              if ($LASTEXITCODE) { throw "Missing Rust target in $dir" }
+            } finally { Pop-Location }
+          }
+          $lld = Join-Path $env:ProgramFiles 'LLVM/bin/lld-link.exe'
+          if (Test-Path -LiteralPath $lld) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" >> $env:GITHUB_ENV
+          }
+          $version = & ./scripts/windows/project-version.ps1
+          "ARDIA_RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+          "Ardia $version / $env:ARDIA_REF" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Compile Windows x64 desktop library
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p ardia-app-host --target $env:TARGET
+          if ($LASTEXITCODE) { throw 'Desktop build failed' }
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/bins" -Force | Out-Null
+          Copy-Item -LiteralPath "target/$env:TARGET/release/ardia_app_host.dll" -Destination "$env:RUNNER_TEMP/bins"
+
+      - name: Compile the update verifier
+        shell: pwsh
+        run: |
+          & ./scripts/windows/update-verify.ps1 -Cpu x64 -Out "$env:RUNNER_TEMP/verifier"
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP/verifier/ardia-update-verify.exe" -Destination "$env:RUNNER_TEMP/bins"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: build-inputs-x64
+          path: ${{ runner.temp }}/bins/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  installer:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - name: Check out matching packaging tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ardia-browser/ardia
+          ref: ${{ env.ARDIA_REF }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /version.env
+            /.github/actions/ubo/
+            /crates/ardia-app/resources/ubo.sh
+            /crates/ardia-app/resources/extensions/ublock-lite-settings/
+            /scripts/ubo/
+            /scripts/lib/
+            /scripts/windows/
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: build-inputs-x64
+          path: ${{ runner.temp }}/bins
+
+      - name: Download and verify the pinned Chromium engine
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & ./scripts/windows/fetch-engine.ps1 -Cpu x64 -Out "$env:RUNNER_TEMP/engine"
+
+      - id: ubo
+        uses: ./.github/actions/ubo
+        with:
+          out_dir: ${{ runner.temp }}/gpui-ubo
+
+      - name: Assemble the desktop app with uBlock Origin
+        shell: pwsh
+        env:
+          UBO_DIR: ${{ steps.ubo.outputs.ext_dir }}
+        run: |
+          $params = @{
+            Engine = "$env:RUNNER_TEMP/engine"
+            AppDll = "$env:RUNNER_TEMP/bins/ardia_app_host.dll"
+            UpdateVerify = "$env:RUNNER_TEMP/bins/ardia-update-verify.exe"
+            UboDir = $env:UBO_DIR
+            Out = "$env:RUNNER_TEMP/Ardia"
+            Shippable = $true
+            Version = (& ./scripts/windows/project-version.ps1)
+            Build = [int]$env:GITHUB_RUN_NUMBER
+          }
+          & ./scripts/windows/assemble-gpui.ps1 @params
+
+      - name: Check DLL dependencies
+        shell: pwsh
+        run: |
+          & ./scripts/windows/dependency-check.ps1 -App "$env:RUNNER_TEMP/Ardia"
+
+      - name: Build the installer and record its SHA-256
+        shell: pwsh
+        run: |
+          $app = "$env:RUNNER_TEMP/Ardia"
+          $dist = "$env:RUNNER_TEMP/installer"
+          & ./scripts/windows/make-installer.ps1 -Cpu x64 -Source $app -Out $dist
+          $exe = Join-Path $dist 'Ardia-Setup-x64.exe'
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  Ardia-Setup-x64.exe" | Set-Content -LiteralPath "$exe.sha256" -Encoding ascii
+          Copy-Item -LiteralPath "$app/Ardia.build.json" -Destination $dist
+          "Source commit: $env:ARDIA_REF" >> $env:GITHUB_STEP_SUMMARY
+          "Ardia-Setup-x64.exe SHA-256: $hash" >> $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Ardia-Windows-x64
+          path: ${{ runner.temp }}/installer/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
