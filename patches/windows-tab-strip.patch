@@ -1,3 +1,20 @@
+diff --git a/crates/ardia-state/src/actions/window_ops.rs b/crates/ardia-state/src/actions/window_ops.rs
+index 7b3953e..8126b20 100644
+--- a/crates/ardia-state/src/actions/window_ops.rs
++++ b/crates/ardia-state/src/actions/window_ops.rs
+@@ -1074,6 +1074,12 @@ impl Tx<'_> {
+             None,
+             frame,
+         )?;
++        if crate::shortcuts::Platform::current() == crate::shortcuts::Platform::Windows
++            && source.tab_layout == Some(crate::model::TabLayout::Top)
++            && let Some(w) = self.window_mut(&id)
++        {
++            w.tab_layout = source.tab_layout;
++        }
+         if let Some(on) = source.auto_hide_tabs {
+             if let Some(w) = self.window_mut(&id) {
+                 w.auto_hide_tabs = Some(on);
 diff --git a/crates/ardia-ui/src/content/auto_hide.rs b/crates/ardia-ui/src/content/auto_hide.rs
 index b3096a7..9408bb2 100644
 --- a/crates/ardia-ui/src/content/auto_hide.rs
@@ -81,11 +98,156 @@ index cd1596b..5c60c2d 100644
      let trail = new_tab_trail(c, tab, pane.in_split, pane.owns_incognito);
      let bar = Bar {
          c,
+diff --git a/crates/ardia-ui/src/sidebar/drag/cross_window.rs b/crates/ardia-ui/src/sidebar/drag/cross_window.rs
+index c1fbc4b..7a89785 100644
+--- a/crates/ardia-ui/src/sidebar/drag/cross_window.rs
++++ b/crates/ardia-ui/src/sidebar/drag/cross_window.rs
+@@ -1,5 +1,6 @@
+ use super::*;
+ use crate::sidebar::strip_drag::{self, Landing, Release};
++use crate::sidebar::tab_strip::window_drag;
+ use ardia_state::WindowId;
+ 
+ pub fn track_cross_window<E: InteractiveElement>(root: E, c: &Chrome) -> E {
+@@ -11,11 +12,18 @@ pub fn track_cross_window<E: InteractiveElement>(root: E, c: &Chrome) -> E {
+         let store = store.clone();
+         let emit = emit.clone();
+         move |event: &gpui::MouseUpEvent, win: &mut Window, cx: &mut App| {
+-            if event.button == gpui::MouseButton::Left {
++            if event.button == gpui::MouseButton::Left
++                && !window_drag::land(&window, &store, &emit, event, win, cx)
++            {
+                 land_cross(&window, &store, &emit, win, cx);
+             }
+         }
+     };
++    let drag_source = source.clone();
++    let drag_store = store.clone();
++    let root = root.on_drag_move::<window_drag::WindowTab>(move |event, win, cx| {
++        window_drag::moved(&drag_source, &drag_store, event, win, cx);
++    });
+     root.on_drag_move::<TabDrag>(move |event, win, cx| {
+         note_cross_move(&source, &store, &emit, event, win, cx);
+     })
+diff --git a/crates/ardia-ui/src/sidebar/strip_drag.rs b/crates/ardia-ui/src/sidebar/strip_drag.rs
+index 0ed410c..35ce099 100644
+--- a/crates/ardia-ui/src/sidebar/strip_drag.rs
++++ b/crates/ardia-ui/src/sidebar/strip_drag.rs
+@@ -129,6 +129,7 @@ pub struct LocalDrag {
+     pub slots: Vec<StripSlot>,
+     pub origin_x: f32,
+     pub strip_bottom: f32,
++    reorder_only: bool,
+     shifts: Vec<Slide>,
+     rest: Option<HoldRest>,
+     split_preview: Option<Preview>,
+@@ -310,6 +311,7 @@ pub fn begin_local(
+     from_split: Vec<TabId>,
+     pointer: (f32, f32),
+     grab: f32,
++    reorder_only: bool,
+ ) {
+     let Some(snapshot) = take_snapshot(window) else {
+         return;
+@@ -334,6 +336,7 @@ pub fn begin_local(
+                 drag_width,
+                 pointer,
+                 grab,
++                reorder_only,
+                 lifted: false,
+                 gap: from,
+                 spot: from.map(StripSpot::Move),
+@@ -454,6 +457,9 @@ fn hold_hit(
+     band: f32,
+     only_target: Option<&HoldTarget>,
+ ) -> Option<(usize, HoldTarget, SplitHalf)> {
++    if drag.reorder_only {
++        return None;
++    }
+     for (i, slot) in drag.slots.iter().enumerate() {
+         if Some(i) == drag.from {
+             continue;
+@@ -878,6 +884,17 @@ fn over<'a>(c: &'a CrossDrag, point: (f32, f32), order: &[WindowId]) -> Option<&
+         })
+ }
+ 
++pub(super) fn window_at(
++    point: (f32, f32),
++    focus_order: &[WindowId],
++) -> Option<(WindowId, (f32, f32))> {
++    with(|c| {
++        let window = over(c, point, focus_order)?;
++        let rect = c.windows.get(window)?;
++        Some((window.clone(), (point.0 - rect.x, point.1 - rect.y)))
++    })
++}
++
+ pub fn incoming(window: &WindowId, focus_order: &[WindowId]) -> Option<(f32, f32)> {
+     with(|c| {
+         let point = c.point?;
+@@ -1058,7 +1075,7 @@ mod tests {
+     fn start_local(name: &str, snap: StripSnapshot) -> (WindowId, Instant) {
+         let w = WindowId::new(name);
+         defer_strip(&w, move || snap);
+-        begin_local(&w, &TabId::new("a"), Vec::new(), (150.0, 20.0), 50.0);
++        begin_local(&w, &TabId::new("a"), Vec::new(), (150.0, 20.0), 50.0, false);
+         (w, Instant::now())
+     }
+ 
+@@ -1146,7 +1163,7 @@ mod tests {
+         defer_strip(&w, || panic!("superseded layout"));
+         defer_strip(&w, || tab_snapshot(&["a", "b", "c"], false));
+         assert!(!active(&w));
+-        begin_local(&w, &TabId::new("a"), Vec::new(), (150., 20.), 50.);
++        begin_local(&w, &TabId::new("a"), Vec::new(), (150., 20.), 50., false);
+         assert!(active(&w));
+         let mut scrolled = tab_snapshot(&["a", "b", "c"], false);
+         scrolled.origin_x -= 104.;
+@@ -1198,6 +1215,31 @@ mod tests {
+         forget_window(&w);
+     }
+ 
++    #[test]
++    fn window_tabs_only_reorder_after_dwell_and_return() {
++        let w = WindowId::new("reorder-only");
++        let now = Instant::now();
++        for groups in [false, true] {
++            for reduced in [false, true] {
++                for lift in [false, true] {
++                    let mut snap = tab_snapshot(&["a", "b", "c"], groups);
++                    snap.reduced_motion = reduced;
++                    defer_strip(&w, move || snap);
++                    begin_local(&w, &TabId::new("a"), Vec::new(), (150., 20.), 50., true);
++                    if lift {
++                        local_moved(&w, (200., STRIP_HEIGHT + STRIP_LIFT_SLOP + 1.), now);
++                    }
++                    assert!(local_moved(&w, (270., 20.), now).1.is_none());
++                    let late = ms(now, SPLIT_STAGE_DEBOUNCE_MS + 100);
++                    assert!(retarget_local(&w, late).1.is_none());
++                    let drop = take_local_drop(&w, late).unwrap();
++                    assert_eq!(drop.spot, StripSpot::Move(1));
++                    forget_window(&w);
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn dwelling_on_a_strip_tab_arms_split_only_when_slot_has_room() {
+         let (w, now) = start_local("local-hold", tab_snapshot(&["a", "b", "c"], true));
 diff --git a/crates/ardia-ui/src/sidebar/tab_strip.rs b/crates/ardia-ui/src/sidebar/tab_strip.rs
-index 8bfd5ee..db2ea46 100644
+index 8bfd5ee..b22f832 100644
 --- a/crates/ardia-ui/src/sidebar/tab_strip.rs
 +++ b/crates/ardia-ui/src/sidebar/tab_strip.rs
-@@ -226,9 +226,20 @@ fn strip_group_icon(c: &Chrome, id: &GroupId, open: bool, tint: Option<Hsla>) ->
+@@ -6,6 +6,7 @@ mod insets;
+ mod peek;
+ mod slots;
+ mod widths;
++pub(crate) mod window_drag;
+ use drag_snapshot::DragGeometry;
+ use hit_area::{chip_hit_outset, tile_hit_outset};
+ use peek::disarm_peek_at_edge;
+@@ -226,9 +227,20 @@ fn strip_group_icon(c: &Chrome, id: &GroupId, open: bool, tint: Option<Hsla>) ->
          .into_any_element()
  }
  
@@ -109,7 +271,7 @@ index 8bfd5ee..db2ea46 100644
  }
  
  fn selected_shape(
-@@ -351,10 +362,10 @@ fn selected_fills(
+@@ -351,10 +363,10 @@ fn selected_fills(
      container: Option<row_look::ContainerMark>,
      floating: bool,
  ) -> Vec<Hsla> {
@@ -122,7 +284,7 @@ index 8bfd5ee..db2ea46 100644
      fills.extend(band);
      fills.extend(
          container
-@@ -412,7 +423,7 @@ fn selected_shape_on(
+@@ -412,7 +424,7 @@ fn selected_shape_on(
              .rounded(px(tab_radius()))
              .border(px(CHIP_HAIRLINE))
              .border_color(floating_tab_border(p))
@@ -131,7 +293,33 @@ index 8bfd5ee..db2ea46 100644
              .into_any_element();
      }
      let fills = selected_fills(p, band, container, false);
-@@ -1387,12 +1398,12 @@ fn native_tab_chip(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> An
+@@ -625,6 +637,7 @@ fn press_handlers_in(
+         .is_some_and(|inner| ardia_state::groups::depth(&c.state.groups, inner.as_str()) > 0);
+     let drop_window = c.window.id.clone();
+     let drag_window = c.window.id.clone();
++    let window_tab = dock.is_none() && window_drag::enabled(c);
+     let drag_split_members = split_members.clone();
+     let ghost_window_id = c.window.id.clone();
+     let defer_pick = crate::window::active_switch::picks_on_release(c, &tab.id);
+@@ -746,6 +759,9 @@ fn press_handlers_in(
+         );
+     })
+     .when(!in_folder, |this| {
++        if window_tab {
++            return window_drag::attach(this, payload, drag_window, drag_split_members);
++        }
+         this.on_drag(payload, move |drag, grab, window, cx| {
+             crate::content::split_view::note_strip_drag(&strip_key, &drag.tab);
+             let drag = drag.clone();
+@@ -765,6 +781,7 @@ fn press_handlers_in(
+                     drag_split_members.clone(),
+                     pointer,
+                     crate::scale::points(grab.x),
++                    false,
+                 );
+             }
+             let inner = cx.new(|_| TabDragGhost::new(drag));
+@@ -1387,12 +1404,12 @@ fn native_tab_chip(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> An
      let show_speaker =
          !compact && (!renaming || editor_room >= FAVICON + SPEAKER_BOX + 2.0 * CHIP_LABEL_GAP);
      let closable = active || tuck.is_some() || width >= CLOSE_MIN_CHIP;
@@ -147,7 +335,7 @@ index 8bfd5ee..db2ea46 100644
      let ink = match site_ink {
          Some(site) => site.text,
          None if active => p.tab_selected_text,
-@@ -1660,12 +1671,12 @@ fn split_chip(c: &Chrome, tabs: &[TabId], width: f32) -> AnyElement {
+@@ -1660,12 +1677,12 @@ fn split_chip(c: &Chrome, tabs: &[TabId], width: f32) -> AnyElement {
      let first = tabs.first().cloned().unwrap_or_else(|| TabId::new(""));
      let band_tab = focused.as_ref().unwrap_or(&first);
      let shown = c.state.tab(band_tab.as_str());
@@ -163,7 +351,7 @@ index 8bfd5ee..db2ea46 100644
      let vertical = c
          .state
          .split_of(first.as_str())
-@@ -3853,9 +3864,8 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
+@@ -3853,9 +3870,8 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
              )
              .map(|glide| {
                  let surface = c.surface();
@@ -175,7 +363,7 @@ index 8bfd5ee..db2ea46 100644
                  (glide, band, group)
              })
          }
-@@ -4495,9 +4505,15 @@ mod tests {
+@@ -4495,9 +4511,15 @@ mod tests {
              style: ContainerIndicator::Tint,
          };
          assert_eq!(
@@ -193,7 +381,7 @@ index 8bfd5ee..db2ea46 100644
          );
          let card = row_look::surfaces_under(&look, &[look.p.card]);
          let on_card = |lift: ardia_theme::FaviconLift| {
-@@ -4512,12 +4528,14 @@ mod tests {
+@@ -4512,12 +4534,14 @@ mod tests {
              on_card(against_the_band) < 2.0,
              "so on the card it stays faint"
          );
@@ -307,6 +495,24 @@ index c399224..56c2f77 100644
  fn fill_is_light(ink: &ToolbarInk) -> bool {
      let fill: Hsla = ink.fill.expect("the toolbar takes the site's colour");
      fill.l > 0.5
+diff --git a/crates/ardia-ui/src/tests/strip_drag_ghost.rs b/crates/ardia-ui/src/tests/strip_drag_ghost.rs
+index 7ac0468..4170ad9 100644
+--- a/crates/ardia-ui/src/tests/strip_drag_ghost.rs
++++ b/crates/ardia-ui/src/tests/strip_drag_ghost.rs
+@@ -32,7 +32,12 @@ fn lifted_fill(cx: &mut TestAppContext, appearance: &str) -> (gpui::Hsla, gpui::
+                 cx,
+             );
+         }
+-        cx.active_drag_value::<TabDrag>().map(|drag| drag.fill)
++        cx.active_drag_value::<TabDrag>()
++            .or_else(|| {
++                cx.active_drag_value::<crate::sidebar::tab_strip::window_drag::WindowTab>()
++                    .map(|drag| &drag.payload)
++            })
++            .map(|drag| drag.fill)
+     });
+     let fill = fill.expect("dragging a strip tab lifts a TabDrag");
+     let painted = cx.in_window(browser.handle.into(), |_, window, cx| {
 diff --git a/crates/ardia-ui/src/tests/window_buttons.rs b/crates/ardia-ui/src/tests/window_buttons.rs
 index 7ce8ccb..37336ff 100644
 --- a/crates/ardia-ui/src/tests/window_buttons.rs
@@ -610,3 +816,265 @@ index b0bc8fc..42ae8fc 100644
                  }
                  _ => caption_corner(card, row, input.full_screen),
              })
+diff --git a/crates/ardia-ui/src/sidebar/tab_strip/window_drag.rs b/crates/ardia-ui/src/sidebar/tab_strip/window_drag.rs
+new file mode 100644
+index 0000000..bdfb73d
+--- /dev/null
++++ b/crates/ardia-ui/src/sidebar/tab_strip/window_drag.rs
+@@ -0,0 +1,256 @@
++use ardia_state::model::{EffectiveLayout, Frame};
++use ardia_state::shortcuts::Platform;
++use ardia_state::windows::WindowKind;
++use ardia_state::{Action, BrowserState, BrowserStore, TabId, WindowId};
++use gpui::{
++    App, AppContext, Div, DragMoveEvent, MouseUpEvent, Pixels, Point, Stateful,
++    StatefulInteractiveElement, Window,
++};
++
++use super::{DockGhost, local_commit};
++use crate::msg::{Emit, Msg};
++use crate::scale::{current, logical_point, points};
++use crate::sidebar::strip_drag::{self, STRIP_LIFT_SLOP};
++use crate::sidebar::strip_layout::{MID, STRIP_HEIGHT};
++use crate::window::chrome::{Chrome, TabDrag, TabDragGhost};
++
++pub(crate) struct WindowTab {
++    source: WindowId,
++    pub(crate) payload: TabDrag,
++}
++
++pub(super) fn enabled(c: &Chrome) -> bool {
++    c.layout.layout == EffectiveLayout::TopStrip
++        && crate::window::caption_buttons::platform() == Platform::Windows
++}
++
++pub(super) fn attach(
++    chip: Stateful<Div>,
++    payload: TabDrag,
++    source: WindowId,
++    split: Vec<TabId>,
++) -> Stateful<Div> {
++    chip.on_drag(WindowTab { source, payload }, move |drag, grab, window, cx| {
++        let at = window.mouse_position();
++        let source = &drag.source;
++        let tab = &drag.payload.tab;
++        crate::content::split_view::clear_strip_drag(source.as_str());
++        strip_drag::begin_local(
++            source,
++            tab,
++            split.clone(),
++            logical_point(at),
++            points(grab.x),
++            true,
++        );
++        track(source, tab, at, window, cx);
++        let face = cx.new(|_| TabDragGhost::new(drag.payload.clone()));
++        cx.new(|_| DockGhost {
++            window: source.to_string(),
++            window_id: source.clone(),
++            inner: Some(face.into()),
++        })
++    })
++}
++
++fn track(source: &WindowId, tab: &TabId, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
++    let now = crate::sidebar::motion_clock::now();
++    let (changed, _) = strip_drag::local_moved(source, logical_point(at), now);
++    if strip_drag::moved(source, tab, logical_point(window.bounds().origin + at)) {
++        cx.refresh_windows();
++    } else if changed {
++        window.refresh();
++    }
++}
++
++pub(crate) fn moved(
++    source: &WindowId,
++    store: &BrowserStore,
++    event: &DragMoveEvent<WindowTab>,
++    window: &mut Window,
++    cx: &mut App,
++) {
++    let drag = event.drag(cx);
++    if source != &drag.source {
++        return;
++    }
++    let state = store.snapshot();
++    if !window.is_fullscreen()
++        && state
++            .window(source.as_str())
++            .is_some_and(|w| w.tab_ids.len() == 1 && w.tab_ids.contains(&drag.payload.tab))
++        && !state
++            .windows
++            .values()
++            .any(|w| w.id != *source && w.kind == WindowKind::Main)
++    {
++        finish(source, window, cx);
++        crate::sidebar::header::move_window_after_drag(window);
++        return;
++    }
++    let tab = drag.payload.tab.clone();
++    track(source, &tab, event.event.position, window, cx);
++}
++
++fn finish(source: &WindowId, window: &mut Window, cx: &mut App) {
++    strip_drag::cancel_local(source);
++    strip_drag::cancel_cross(source);
++    cx.stop_active_drag(window);
++    cx.stop_propagation();
++    cx.refresh_windows();
++}
++
++fn other_strip(
++    state: &BrowserState,
++    source: &WindowId,
++    screen: (f32, f32),
++) -> Option<(WindowId, Option<TabId>)> {
++    let (target, (x, y)) = strip_drag::window_at(screen, &state.focus_order)?;
++    let dest = state.window(target.as_str())?;
++    if &target == source
++        || dest.kind != WindowKind::Main
++        || state.effective_layout(target.as_str()) != EffectiveLayout::TopStrip
++    {
++        return None;
++    }
++    let strip = strip_drag::take_snapshot(&target)?;
++    let in_strip = y <= strip.strip_bottom + strip_drag::INCOMING_REACH;
++    let before = strip
++        .slots
++        .iter()
++        .filter(|s| s.left + s.width / 2.0 >= x - strip.origin_x)
++        .filter_map(|s| s.tabs.first())
++        .find(|t| dest.tab_ids.contains(t) && !state.in_pinned_container(t.as_str()))
++        .cloned();
++    strip_drag::defer_strip(&target, move || strip);
++    in_strip.then_some((target, before))
++}
++
++fn detached_frame(window: &Window, screen: Point<Pixels>, grab: f32) -> Frame {
++    let size = window.window_bounds().get_bounds().size;
++    Frame::new(
++        f64::from((f32::from(screen.x) - grab * current()).round()),
++        f64::from((f32::from(screen.y) - MID * current()).round()),
++        size.width.into(),
++        size.height.into(),
++    )
++}
++
++pub(crate) fn land(
++    source: &WindowId,
++    store: &BrowserStore,
++    emit: &Emit,
++    event: &MouseUpEvent,
++    window: &mut Window,
++    cx: &mut App,
++) -> bool {
++    let Some(drag) = cx.active_drag_value::<WindowTab>() else {
++        return false;
++    };
++    if &drag.source != source {
++        return true;
++    }
++    let tab = drag.payload.tab.clone();
++    let state = store.snapshot();
++    let Some(owner) = state
++        .window(source.as_str())
++        .filter(|w| w.tab_ids.contains(&tab))
++    else {
++        finish(source, window, cx);
++        return true;
++    };
++    let at = logical_point(event.position);
++    let screen = window.bounds().origin + event.position;
++    let (bottom, grab) = strip_drag::with(|c| {
++        c.locals.get(source).map_or((STRIP_HEIGHT, 90.0), |d| {
++            (d.strip_bottom, d.grab.clamp(0.0, d.drag_width.max(0.0)))
++        })
++    });
++    if at.0 >= 0.0
++        && at.0 < points(window.viewport_size().width)
++        && at.1 >= 0.0
++        && at.1 <= bottom + STRIP_LIFT_SLOP
++    {
++        strip_drag::local_moved(source, at, crate::sidebar::motion_clock::now());
++        local_commit(source, emit, window, cx);
++    } else if owner.kind == WindowKind::Main {
++        if let Some((target, before)) = other_strip(&state, source, logical_point(screen)) {
++            emit.send(
++                Msg::Store(Action::MoveTabs {
++                    tabs: vec![tab],
++                    window: target,
++                    before,
++                }),
++                window,
++                cx,
++            );
++        } else if owner.tab_ids.len() > 1 {
++            emit.send(
++                Msg::Store(Action::TearOffTabs {
++                    tabs: vec![tab],
++                    frame: Some(detached_frame(window, screen, grab)),
++                }),
++                window,
++                cx,
++            );
++        }
++    }
++    finish(source, window, cx);
++    true
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::tests::support::{Browser, DrawnPlatform, InWindow, SteppedClock, tab_selector};
++    use ardia_state::model::TabLayout;
++    use gpui::{InputEvent as _, Modifiers, MouseButton, MouseMoveEvent, TestAppContext, point, px};
++
++    #[gpui::test]
++    fn a_fast_drop_on_a_page_edge_moves_the_same_tab_to_a_regular_window(cx: &mut TestAppContext) {
++        let _clock = SteppedClock::start();
++        let _windows = DrawnPlatform::on(cx, Platform::Windows);
++        let browser = Browser::open_on(cx, Platform::Windows);
++        browser.set_tab_layout(cx, TabLayout::Top);
++        browser.new_tab(cx, "https://first.test/");
++        let tab = browser.new_tab(cx, "https://dragged.test/");
++        browser.rest_strip(cx);
++        let start = browser.drawn(cx, tab_selector("strip-tab", &tab)).center();
++        let page = browser.drawn(cx, "page");
++        let edge = point(page.origin.x + px(18.), page.center().y);
++        let count = browser.state().windows.len();
++        browser.visual(cx).simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
++        cx.in_window(browser.handle.into(), |_, win, cx| {
++            win.dispatch_event(
++                MouseMoveEvent {
++                    position: edge,
++                    pressed_button: Some(MouseButton::Left),
++                    modifiers: Modifiers::none(),
++                }
++                .to_platform_input(),
++                cx,
++            );
++            assert!(cx.active_drag_value::<WindowTab>().is_some());
++            win.dispatch_event(
++                MouseUpEvent {
++                    position: edge,
++                    button: MouseButton::Left,
++                    modifiers: Modifiers::none(),
++                    click_count: 1,
++                }
++                .to_platform_input(),
++                cx,
++            );
++            assert!(!cx.has_active_drag());
++        });
++        cx.run_until_parked();
++        let state = browser.state();
++        assert!(state.split_of(tab.as_str()).is_none());
++        let target = &state.tab(tab.as_str()).unwrap().window_id;
++        assert_ne!(target, &browser.window);
++        assert_eq!(state.windows.len(), count + 1);
++        assert_eq!(state.window(target.as_str()).unwrap().kind, WindowKind::Main);
++        assert!(!strip_drag::active(&browser.window));
++        assert!(!strip_drag::has_cross_for(&browser.window));
++    }
++}
