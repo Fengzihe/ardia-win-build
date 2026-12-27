@@ -1,3 +1,312 @@
+diff --git a/crates/ardia-ui/src/content/auto_hide.rs b/crates/ardia-ui/src/content/auto_hide.rs
+index b3096a7..9408bb2 100644
+--- a/crates/ardia-ui/src/content/auto_hide.rs
++++ b/crates/ardia-ui/src/content/auto_hide.rs
+@@ -6,7 +6,7 @@ use ardia_state::tabs::Tab;
+ use ardia_state::{BrowserState, TabId, WindowId};
+ use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div, prelude::*};
+ 
+-use crate::content::toolbar::{ink_for, top_band};
++use crate::content::toolbar::{address_ink, top_band};
+ use crate::host::UiHost;
+ use crate::primitives::tokens::space;
+ use crate::window::chrome::Chrome;
+@@ -246,7 +246,7 @@ pub fn collapsed_bar(
+         m.bar = Some(Rect::new(card.x, card.y, card.w, row_height));
+         (m.progress(now), m.peek, m.trail)
+     });
+-    let ink = ink_for(c, Some(tab));
++    let ink = address_ink(c, Some(tab));
+     let radius = c.layout.page_corner_radius();
+     let band_height = height + if peek { 0.0 } else { trail };
+     let host = Arc::clone(c.host);
+diff --git a/crates/ardia-ui/src/content/toolbar.rs b/crates/ardia-ui/src/content/toolbar.rs
+index cd1596b..5c60c2d 100644
+--- a/crates/ardia-ui/src/content/toolbar.rs
++++ b/crates/ardia-ui/src/content/toolbar.rs
+@@ -120,7 +120,22 @@ pub fn site_ink(color: ardia_theme::RgbaColor) -> ToolbarInk {
+     }
+ }
+ 
++pub(crate) fn fixed_top_ink(c: &Chrome) -> Option<ToolbarInk> {
++    use ardia_state::model::EffectiveLayout;
++    use ardia_state::shortcuts::Platform;
++    (c.layout.layout == EffectiveLayout::TopStrip
++        && crate::window::caption_buttons::platform() == Platform::Windows)
++        .then(|| site_ink(ardia_theme::RgbaColor::WHITE))
++}
++
++pub(crate) fn address_ink(c: &Chrome, tab: Option<&Tab>) -> ToolbarInk {
++    fixed_top_ink(c).unwrap_or_else(|| ink_for(c, tab))
++}
++
+ pub fn corner_ink(c: &Chrome) -> ToolbarInk {
++    if let Some(ink) = fixed_top_ink(c) {
++        return ink;
++    }
+     let Some(active) = c.active else {
+         return ink(c);
+     };
+@@ -663,6 +678,7 @@ pub fn capture_symbol(camera: bool, screen: bool) -> &'static str {
+ }
+ 
+ fn empty_field_text(c: &Chrome) -> AnyElement {
++    let color = fixed_top_ink(c).map_or(c.p.placeholder, |ink| ink.secondary);
+     let placeholder = crate::omnibox::placeholder(
+         None,
+         c.window.kind == ardia_state::windows::WindowKind::Incognito,
+@@ -672,13 +688,13 @@ fn empty_field_text(c: &Chrome) -> AnyElement {
+         .items_center()
+         .gap(px(space::S))
+         .min_w_0()
+-        .child(icon(Icon::Search, 13.0, c.p.placeholder))
++        .child(icon(Icon::Search, 13.0, color))
+         .child(
+             div()
+                 .min_w_0()
+                 .truncate()
+                 .text_size(px(crate::primitives::tokens::type_size::body()))
+-                .text_color(c.p.placeholder)
++                .text_color(color)
+                 .child(SharedString::from(placeholder)),
+         )
+         .into_any_element()
+@@ -1575,8 +1591,8 @@ fn stock_pane_bar(
+     right: Option<window_menu::ToolbarRight>,
+ ) -> AnyElement {
+     let row = &toolbar::themed_row(c.state.settings.compact_toolbar);
+-    let ink = ink_for(c, pane.tab.map(|t| t.as_ref()));
+     let tab = pane.tab.map(|t| t.as_ref());
++    let ink = address_ink(c, tab);
+     let trail = new_tab_trail(c, tab, pane.in_split, pane.owns_incognito);
+     let bar = Bar {
+         c,
+diff --git a/crates/ardia-ui/src/sidebar/tab_strip.rs b/crates/ardia-ui/src/sidebar/tab_strip.rs
+index 8bfd5ee..db2ea46 100644
+--- a/crates/ardia-ui/src/sidebar/tab_strip.rs
++++ b/crates/ardia-ui/src/sidebar/tab_strip.rs
+@@ -226,9 +226,20 @@ fn strip_group_icon(c: &Chrome, id: &GroupId, open: bool, tint: Option<Hsla>) ->
+         .into_any_element()
+ }
+ 
+-fn site_band(c: &Chrome, tab: &Tab) -> Option<Hsla> {
+-    let ink = crate::content::toolbar::ink_for(c, Some(tab));
+-    ink.fill.filter(|_| !c.state.settings.minimalism_mode)
++pub(crate) fn selected_ink(
++    c: &Chrome,
++    tab: &Tab,
++    floating: bool,
++) -> Option<crate::content::toolbar::ToolbarInk> {
++    use crate::content::toolbar::{fixed_top_ink, ink_for};
++    if let Some(ink) = fixed_top_ink(c) {
++        return Some(ink);
++    }
++    if floating || c.state.settings.minimalism_mode {
++        return None;
++    }
++    let ink = ink_for(c, Some(tab));
++    ink.fill.map(|_| ink)
+ }
+ 
+ fn selected_shape(
+@@ -351,10 +362,10 @@ fn selected_fills(
+     container: Option<row_look::ContainerMark>,
+     floating: bool,
+ ) -> Vec<Hsla> {
+-    let mut fills = vec![p.card];
+     if floating {
+-        return fills;
++        return vec![band.unwrap_or(p.card)];
+     }
++    let mut fills = vec![p.card];
+     fills.extend(band);
+     fills.extend(
+         container
+@@ -412,7 +423,7 @@ fn selected_shape_on(
+             .rounded(px(tab_radius()))
+             .border(px(CHIP_HAIRLINE))
+             .border_color(floating_tab_border(p))
+-            .bg(p.card)
++            .bg(band.unwrap_or(p.card))
+             .into_any_element();
+     }
+     let fills = selected_fills(p, band, container, false);
+@@ -1387,12 +1398,12 @@ fn native_tab_chip(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> An
+     let show_speaker =
+         !compact && (!renaming || editor_room >= FAVICON + SPEAKER_BOX + 2.0 * CHIP_LABEL_GAP);
+     let closable = active || tuck.is_some() || width >= CLOSE_MIN_CHIP;
+-    let band = if active && !floating() {
+-        site_band(c, tab)
++    let site_ink = if active {
++        selected_ink(c, tab, floating())
+     } else {
+         None
+     };
+-    let site_ink = band.map(|_| crate::content::toolbar::ink_for(c, Some(tab)));
++    let band = site_ink.and_then(|ink| ink.fill);
+     let ink = match site_ink {
+         Some(site) => site.text,
+         None if active => p.tab_selected_text,
+@@ -1660,12 +1671,12 @@ fn split_chip(c: &Chrome, tabs: &[TabId], width: f32) -> AnyElement {
+     let first = tabs.first().cloned().unwrap_or_else(|| TabId::new(""));
+     let band_tab = focused.as_ref().unwrap_or(&first);
+     let shown = c.state.tab(band_tab.as_str());
+-    let band = if active && !floating() {
+-        shown.and_then(|t| site_band(c, t))
++    let site = if active {
++        shown.and_then(|tab| selected_ink(c, tab, floating()))
+     } else {
+         None
+     };
+-    let site = band.and(shown.map(|t| crate::content::toolbar::ink_for(c, Some(t))));
++    let band = site.and_then(|ink| ink.fill);
+     let vertical = c
+         .state
+         .split_of(first.as_str())
+@@ -3853,9 +3864,8 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
+             )
+             .map(|glide| {
+                 let surface = c.surface();
+-                let band = (!frame.floating)
+-                    .then(|| site_band(&surface, active_tab))
+-                    .flatten();
++                let band = selected_ink(&surface, active_tab, frame.floating)
++                    .and_then(|ink| ink.fill);
+                 (glide, band, group)
+             })
+         }
+@@ -4495,9 +4505,15 @@ mod tests {
+             style: ContainerIndicator::Tint,
+         };
+         assert_eq!(
+-            selected_fills(&look.p, Some(light_site), Some(tinted), true),
++            selected_fills(&look.p, None, Some(tinted), true),
+             vec![look.p.card],
+-            "a floating chip paints only its card"
++            "without a fixed fill a floating chip paints its card"
++        );
++        let white = hsla(ardia_theme::RgbaColor::WHITE);
++        assert_eq!(
++            selected_fills(&look.p, Some(white), Some(tinted), true),
++            vec![white],
++            "a floating Windows chip uses its fixed background"
+         );
+         let card = row_look::surfaces_under(&look, &[look.p.card]);
+         let on_card = |lift: ardia_theme::FaviconLift| {
+@@ -4512,12 +4528,14 @@ mod tests {
+             on_card(against_the_band) < 2.0,
+             "so on the card it stays faint"
+         );
+-        let floating = selected_chip_lift(&look, &favicon, Some(light_site), None, true);
++        let floating = selected_chip_lift(&look, &favicon, None, None, true);
+         assert!(
+             floating.chip.is_some(),
+             "the floating split lifts against its card"
+         );
+         assert!(on_card(floating) >= ardia_theme::favicon_lift::CHIP_CONTRAST);
++        let on_white = selected_chip_lift(&look, &favicon, Some(white), None, true);
++        assert_eq!(on_white.chip, None);
+     }
+ 
+     #[test]
+diff --git a/crates/ardia-ui/src/tests/adaptive_dark_tint.rs b/crates/ardia-ui/src/tests/adaptive_dark_tint.rs
+index c399224..56c2f77 100644
+--- a/crates/ardia-ui/src/tests/adaptive_dark_tint.rs
++++ b/crates/ardia-ui/src/tests/adaptive_dark_tint.rs
+@@ -2,11 +2,14 @@ use std::sync::Arc;
+ 
+ use ardia_state::actions::PageUpdate;
+ use ardia_state::settings::SettingsPatch;
++use ardia_state::shortcuts::Platform;
++use ardia_state::tabs::Tab;
+ use ardia_theme::RgbaColor;
+ use gpui::{Hsla, TestAppContext};
+ 
+-use super::support::Browser;
+-use crate::content::toolbar::{ToolbarInk, ink_for};
++use super::support::{Browser, DrawnPlatform};
++use crate::content::toolbar::{ToolbarInk, address_ink, corner_ink, ink_for, site_ink};
++use crate::sidebar::tab_strip::selected_ink;
+ use crate::window::chrome::Chrome;
+ 
+ const LIGHT_SITE: &str = "https://light.example/";
+@@ -28,7 +31,11 @@ fn show_site(browser: &Browser, cx: &mut TestAppContext, url: &str, tint: RgbaCo
+     browser.redraw(cx);
+ }
+ 
+-fn active_ink(browser: &Browser, cx: &mut TestAppContext) -> ToolbarInk {
++fn with_active<R>(
++    browser: &Browser,
++    cx: &mut TestAppContext,
++    read: impl FnOnce(&Chrome, &Tab) -> R,
++) -> R {
+     browser.view(cx, |view| {
+         let state = browser.state();
+         let window = state.window(browser.window.as_str()).expect("window");
+@@ -51,10 +58,62 @@ fn active_ink(browser: &Browser, cx: &mut TestAppContext) -> ToolbarInk {
+             sections: &sections,
+             toast_focus: None,
+         };
+-        ink_for(&c, Some(&tab))
++        read(&c, &tab)
+     })
+ }
+ 
++fn active_ink(browser: &Browser, cx: &mut TestAppContext) -> ToolbarInk {
++    with_active(browser, cx, |c, tab| address_ink(c, Some(tab)))
++}
++
++#[gpui::test]
++fn windows_top_tabs_and_address_bar_ignore_page_colors(cx: &mut TestAppContext) {
++    let _windows = DrawnPlatform::on(cx, Platform::Windows);
++    let browser = Browser::open_on(cx, Platform::Windows);
++    set(&browser, cx, "tabLayout", serde_json::json!("top"));
++    let white = site_ink(RgbaColor::WHITE);
++    assert!(!crate::content::toolbar::dark_site_glass(&white));
++    assert!(white.text.l < 0.5 && white.icon.l < 0.5);
++    for (appearance, extend, adaptive, color) in [
++        ("light", true, false, RgbaColor::hex(0x1F2328)),
++        ("dark", true, true, RgbaColor::WHITE),
++        ("dark", false, false, RgbaColor::hex(0xF5B0AE)),
++    ] {
++        set(&browser, cx, "appearance", serde_json::json!(appearance));
++        set(&browser, cx, "extendWebsiteColor", serde_json::json!(extend));
++        set(&browser, cx, "adaptiveDarkMode", serde_json::json!(adaptive));
++        show_site(&browser, cx, LIGHT_SITE, color);
++        with_active(&browser, cx, |c, tab| {
++            assert_eq!(address_ink(c, Some(tab)), white);
++            assert_eq!(address_ink(c, None), white);
++            assert_eq!(corner_ink(c), white);
++            for floating in [false, true] {
++                assert_eq!(selected_ink(&c.surface(), tab, floating), Some(white));
++            }
++            if !extend {
++                assert_eq!(ink_for(c, Some(tab)).fill, None);
++            }
++        });
++    }
++}
++
++#[gpui::test]
++fn windows_sidebar_and_other_platforms_keep_their_toolbar_colors(cx: &mut TestAppContext) {
++    let navy = RgbaColor::hex(0x0D1117);
++    for (platform, layout) in [
++        (Platform::Windows, "sidebar"),
++        (Platform::Linux, "top"),
++        (Platform::Mac, "top"),
++    ] {
++        let _platform = DrawnPlatform::on(cx, platform);
++        let browser = Browser::open_on(cx, platform);
++        set(&browser, cx, "tabLayout", serde_json::json!(layout));
++        set(&browser, cx, "extendWebsiteColor", serde_json::json!(true));
++        show_site(&browser, cx, LIGHT_SITE, navy);
++        assert_eq!(active_ink(&browser, cx), site_ink(navy));
++    }
++}
++
+ fn fill_is_light(ink: &ToolbarInk) -> bool {
+     let fill: Hsla = ink.fill.expect("the toolbar takes the site's colour");
+     fill.l > 0.5
 diff --git a/crates/ardia-ui/src/tests/window_buttons.rs b/crates/ardia-ui/src/tests/window_buttons.rs
 index 7ce8ccb..37336ff 100644
 --- a/crates/ardia-ui/src/tests/window_buttons.rs
