@@ -34,6 +34,8 @@ jobs:
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            /.gitignore
+            /.gitattributes
             /Cargo.toml
             /Cargo.lock
             /rust-toolchain.toml
@@ -188,6 +190,7 @@ jobs:
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  Ardia-Setup-x64.exe" | Set-Content -LiteralPath "$exe.sha256" -Encoding ascii
           Copy-Item -LiteralPath "$app/Ardia.build.json" -Destination $dist
+          Write-Host "$hash  Ardia-Setup-x64.exe"
           "Source commit: $env:ARDIA_REF" >> $env:GITHUB_STEP_SUMMARY
           "Ardia-Setup-x64.exe SHA-256: $hash" >> $env:GITHUB_STEP_SUMMARY
 
