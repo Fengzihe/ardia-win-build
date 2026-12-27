@@ -1,0 +1,303 @@
+diff --git a/crates/ardia-ui/src/tests/window_buttons.rs b/crates/ardia-ui/src/tests/window_buttons.rs
+index 7ce8ccb..37336ff 100644
+--- a/crates/ardia-ui/src/tests/window_buttons.rs
++++ b/crates/ardia-ui/src/tests/window_buttons.rs
+@@ -220,6 +220,40 @@ fn linux_reload_stays_in_the_sidebar_at_its_default_width(cx: &mut TestAppContex
+     }
+ }
+ 
++#[gpui::test]
++fn windows_top_tabs_leave_large_click_targets_on_the_right(cx: &mut TestAppContext) {
++    let _windows = super::support::DrawnPlatform::on(cx, Platform::Windows);
++    let browser = Browser::open_on(cx, Platform::Windows);
++    set(&browser, cx, "tabLayout", "top");
++    browser.update(cx, |view, _, _| view.snap_dock(1.0));
++    browser.redraw(cx);
++    let row = Row {
++        browser: &browser,
++        case: "Windows horizontal tabs".into(),
++    };
++    let names = [
++        "app-menu",
++        "caption-minimize",
++        "caption-maximize",
++        "caption-close",
++    ];
++    row.left_to_right(cx, &names);
++    let corner = row.at(cx, "caption-corner");
++    assert!(corner.left() > middle(&browser, cx));
++    assert!(row.at(cx, "tab-strip-controls").right() <= corner.left());
++    for name in names {
++        let button = row.at(cx, name);
++        assert!(corner.contains(&button.center()));
++        assert!(button.size.width >= crate::scale::px(32.0));
++        assert!(button.size.height >= crate::scale::px(32.0));
++    }
++    browser.click(cx, "app-menu");
++    assert!(matches!(
++        browser.view(cx, |view| view.ui.menu.clone()),
++        Some((crate::msg::MenuTarget::App, _))
++    ));
++}
++
+ #[gpui::test]
+ fn linux_toolbar_and_top_tabs_follow_each_window_buttons_style(cx: &mut TestAppContext) {
+     let _linux = DrawnAsLinux::on();
+diff --git a/crates/ardia-ui/src/window/caption_buttons.rs b/crates/ardia-ui/src/window/caption_buttons.rs
+index 9c335db..18791da 100644
+--- a/crates/ardia-ui/src/window/caption_buttons.rs
++++ b/crates/ardia-ui/src/window/caption_buttons.rs
+@@ -311,6 +311,11 @@ pub fn placement(platform: Platform, spot: Spot, maximized: bool, frame: WindowF
+                     corner: shown,
+                     ..Placement::default()
+                 }
++            } else if spot == Spot::Strip && !frame.full_screen {
++                Placement {
++                    corner: row,
++                    ..Placement::default()
++                }
+             } else {
+                 Placement {
+                     spot: row,
+@@ -427,10 +432,10 @@ pub fn caption_row(platform: Platform, spot: Spot, frame: WindowFrame) -> bool {
+ }
+ 
+ pub fn wants_corner(platform: Platform, spot: Spot, frame: WindowFrame) -> bool {
+-    if platform == Platform::Linux {
+-        !placement(platform, spot, false, frame).corner.is_empty()
+-    } else {
+-        spot.bare()
++    match platform {
++        Platform::Windows => spot.bare() || (spot == Spot::Strip && !frame.full_screen),
++        Platform::Linux => !placement(platform, spot, false, frame).corner.is_empty(),
++        Platform::Mac => spot.bare(),
+     }
+ }
+ 
+@@ -497,6 +502,21 @@ pub fn corner_metrics() -> Metrics {
+     caption_metrics_of(platform())
+ }
+ 
++fn corner_group_metrics(count: usize) -> Metrics {
++    if platform() == Platform::Windows && count == MOST_CONTROLS {
++        Metrics {
++            button: 32.0,
++            height: 32.0,
++            pitch: 34.0,
++            lead: 0.0,
++            glyph: 15.0,
++            radius: 7.0,
++        }
++    } else {
++        corner_metrics()
++    }
++}
++
+ pub fn spot_metrics(frame: WindowFrame) -> Metrics {
+     metrics_of(platform(), frame)
+ }
+@@ -822,13 +842,13 @@ pub const CORNER_GAP: f32 = ardia_theme::tokens::space::XS;
+ pub const CORNER_PLATE_PAD: f32 = 3.0;
+ 
+ pub fn corner_first(corner: [f32; 2], count: usize) -> [f32; 2] {
+-    let m = corner_metrics();
++    let m = corner_group_metrics(count);
+     let last = corner[0] - CORNER_INSET - m.button / 2.0;
+     [last - count.saturating_sub(1) as f32 * m.pitch, corner[1]]
+ }
+ 
+ pub fn corner_room(count: usize) -> f32 {
+-    let m = corner_metrics();
++    let m = corner_group_metrics(count);
+     if count == 0 {
+         0.0
+     } else {
+@@ -873,9 +893,9 @@ pub fn toolbar_corner_room(
+ }
+ 
+ pub fn corner_in_strip(layout: &crate::window::layout::ChromeLayout) -> bool {
+-    layout
+-        .caption_corner
+-        .is_some_and(|corner| layout.strip.is_some() && corner[1] < layout.card.y)
++    layout.caption_corner.is_some_and(|corner| {
++        layout.has_windows_strip() || (layout.strip.is_some() && corner[1] < layout.card.y)
++    })
+ }
+ 
+ pub fn strip_corner_room(layout: &crate::window::layout::ChromeLayout, platform: Platform) -> f32 {
+@@ -1027,7 +1047,7 @@ fn corner_left(layout: &crate::window::layout::ChromeLayout, platform: Platform)
+         layout.window_frame.with_full_screen(false),
+     )
+     .len();
+-    (count > 0).then(|| corner_first(corner, count)[0] - corner_metrics().button / 2.0)
++    (count > 0).then(|| corner_first(corner, count)[0] - corner_group_metrics(count).button / 2.0)
+ }
+ 
+ pub const CAPTION_COUNT: usize = 3;
+@@ -1051,7 +1071,7 @@ pub fn corner_plate(
+         return None;
+     }
+     let first = corner_first(corner, count);
+-    let m = corner_metrics();
++    let m = corner_group_metrics(count);
+     let top = corner[1] - m.height / 2.0 - CORNER_PLATE_PAD;
+     let bottom = corner[1] + m.height / 2.0 + CORNER_PLATE_PAD;
+     if layout.card.y + layout.toolbar >= bottom {
+@@ -1137,12 +1157,16 @@ pub fn corner_captions(
+     if shown.is_empty() {
+         return Vec::new();
+     }
+-    let ink = corner_caption_ink(
+-        &crate::content::toolbar::corner_ink(c),
+-        plate.is_some(),
+-        c.p,
+-    );
+-    let m = corner_metrics();
++    let ink = if c.layout.has_windows_strip() {
++        CaptionInk::of_palette(c.p)
++    } else {
++        corner_caption_ink(
++            &crate::content::toolbar::corner_ink(c),
++            plate.is_some(),
++            c.p,
++        )
++    };
++    let m = corner_group_metrics(shown.len());
+     let left = first[0] - m.button / 2.0;
+     let top = first[1] - m.height / 2.0;
+     let menu_look = MenuLook {
+@@ -1955,6 +1979,9 @@ mod tests {
+                 if spot.bare() {
+                     assert_eq!(windows.corner, vec![Minimize, Maximize, Close]);
+                     assert!(windows.spot.is_empty());
++                } else if spot == Spot::Strip {
++                    assert_eq!(windows.corner, menu_captions);
++                    assert!(windows.spot.is_empty());
+                 } else {
+                     assert_eq!(windows.spot, menu_captions, "{style:?} {spot:?}");
+                     assert!(windows.corner.is_empty());
+@@ -1962,7 +1989,7 @@ mod tests {
+                 assert!(!windows.header_menu && !windows.caption_row);
+                 assert_eq!(
+                     wants_corner(Platform::Windows, spot, WindowFrame::OWN),
+-                    spot.bare()
++                    spot.bare() || spot == Spot::Strip
+                 );
+                 assert_eq!(
+                     wants_corner(Platform::Mac, spot, WindowFrame::OWN),
+@@ -2134,7 +2161,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn windows_draws_the_menu_and_caption_buttons_where_the_mac_has_traffic_lights() {
++    fn windows_sidebar_keeps_the_menu_and_caption_buttons_together() {
+         assert!(controls(Platform::Mac, false, WindowFrame::OWN).is_empty());
+         assert_eq!(
+             controls(Platform::Windows, false, WindowFrame::OWN),
+@@ -2270,6 +2297,37 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn windows_strip_keeps_the_whole_group_at_the_right_edge() {
++        use Control::*;
++        use ardia_state::model::EffectiveLayout;
++        let _windows = Pinned::on(Platform::Windows);
++        let win = Platform::Windows;
++        for dock in [0.25, 1.0] {
++            let mut layout = hidden_layout(EffectiveLayout::TopStrip, dock, 0.0, true);
++            let frame = layout.window_frame;
++            let corner = layout.caption_corner.expect("strip corner");
++            assert_eq!(corner[0], layout.width);
++            assert_eq!(
++                corner_controls_in(&layout, win, true, frame),
++                vec![Menu, Minimize, Restore, Close]
++            );
++            let first = corner_first(corner, MOST_CONTROLS);
++            let m = corner_group_metrics(MOST_CONTROLS);
++            assert!(m.pitch >= m.button && m.glyph > GLYPH);
++            assert!(first[1] - m.height / 2.0 >= 0.0);
++            assert!(first[1] + m.height / 2.0 <= layout.strip.unwrap().bottom());
++            let room = strip_corner_room(&layout, win);
++            assert_eq!(layout.width - room, first[0] - m.button / 2.0 - CORNER_GAP);
++            let _ = layout.reserve_docks_and_side_panels([0.0, 160.0, 72.0, 0.0], 280.0);
++            assert_eq!(layout.caption_corner, Some(corner));
++            assert_eq!(strip_corner_room(&layout, win), room);
++        }
++        let full = placement(win, Spot::Strip, false, WindowFrame::own(true));
++        assert!(full.corner.is_empty());
++        assert_eq!(full.spot, vec![Menu]);
++    }
++
+     #[test]
+     fn the_caption_buttons_draw_in_one_place_at_a_time() {
+         let _windows = Pinned::on(Platform::Windows);
+@@ -2295,7 +2353,8 @@ mod tests {
+         }
+         let strip = hidden_layout(EffectiveLayout::TopStrip, 1.0, 0.0, true);
+         assert!(strip.controls.is_some());
+-        assert_eq!(strip.caption_corner, None, "a shown tab strip holds them");
++        assert!(corner_in_strip(&strip));
++        assert!(strip_slot_empty(Platform::Windows, strip.window_frame));
+         let full_screen =
+             crate::window::layout::chrome_layout(crate::window::layout::LayoutInput {
+                 full_screen: true,
+diff --git a/crates/ardia-ui/src/window/layout.rs b/crates/ardia-ui/src/window/layout.rs
+index b0bc8fc..42ae8fc 100644
+--- a/crates/ardia-ui/src/window/layout.rs
++++ b/crates/ardia-ui/src/window/layout.rs
+@@ -11,6 +11,7 @@ pub use docked_sidebar::FloatMorph;
+ use crate::content::held_viewport::HeldPageSpans;
+ use crate::window::caption_buttons::WindowFrame;
+ use ardia_state::model::EffectiveLayout;
++use ardia_state::shortcuts::Platform;
+ use ardia_theme::layout::{PageFrame, lights, sidebar, tab_strip, toolbar};
+ 
+ pub use ardia_theme::layout::DEFAULT_WINDOW_CORNER_RADIUS as WINDOW_CORNER_RADIUS;
+@@ -105,6 +106,10 @@ pub struct ChromeLayout {
+ pub const DOCK_ROOM_SHARE: f32 = 0.6;
+ 
+ impl ChromeLayout {
++    pub(super) fn has_windows_strip(&self) -> bool {
++        self.strip.is_some() && crate::window::caption_buttons::platform() == Platform::Windows
++    }
++
+     pub fn page(&self) -> Rect {
+         Rect::new(
+             self.card.x,
+@@ -120,7 +125,9 @@ impl ChromeLayout {
+ 
+     fn reserve_side_panel_room_beside(&mut self, room: f32, undocked_room: f32) {
+         let narrowed = (self.card.w - room).max(0.0);
+-        if let Some(corner) = self.caption_corner.as_mut() {
++        if !self.has_windows_strip()
++            && let Some(corner) = self.caption_corner.as_mut()
++        {
+             corner[0] = (corner[0] - (self.card.w - narrowed))
+                 .max(crate::window::caption_buttons::corner_floor());
+         }
+@@ -175,7 +182,9 @@ impl ChromeLayout {
+             inner_w,
+             (card.h - top - bottom).max(0.0),
+         );
+-        if let Some(corner) = self.caption_corner.as_mut().filter(|at| at[1] >= card.y) {
++        if !self.has_windows_strip()
++            && let Some(corner) = self.caption_corner.as_mut().filter(|at| at[1] >= card.y)
++        {
+             corner[0] = (corner[0] - (card.right() - self.card.right()))
+                 .max(crate::window::caption_buttons::corner_floor());
+             corner[1] += top;
+@@ -458,7 +467,12 @@ fn docked_layout(input: LayoutInput, morph: FloatMorph) -> ChromeLayout {
+             )
+             .then(|| match strip {
+                 Some(rect) if !input.full_screen => {
+-                    Some([card.right(), lights::TOP_STRIP_CENTER[1] + rect.y])
++                    let right = if crate::window::caption_buttons::platform() == Platform::Windows {
++                        rect.right()
++                    } else {
++                        card.right()
++                    };
++                    Some([right, lights::TOP_STRIP_CENTER[1] + rect.y])
+                 }
+                 _ => caption_corner(card, row, input.full_screen),
+             })
