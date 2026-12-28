@@ -26,7 +26,8 @@ jobs:
       CARGO_PROFILE_RELEASE_STRIP: none
       CARGO_PROFILE_RELEASE_LTO: "false"
     steps:
-      - name: Check out Ardia desktop sources
+      - &desktop_sources
+        name: Check out Ardia desktop sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ardia-browser/ardia
@@ -49,26 +50,37 @@ jobs:
             /engine/ardiacore/src/ardia/core/
             /engine/ardiacore-desktop/src/ardia/desktop/renderer/
             /scripts/windows/
+            /scripts/release/windows-feeds.sh
+            /extras/plugins/opencode-sidechat/plugin.json
+            /extras/plugins/zen-tiling-shell/plugin.json
 
-      - name: Check out Windows customizations
+      - &customizations
+        name: Check out Windows customizations
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: customizations
           persist-credentials: false
-          sparse-checkout: patches
+          sparse-checkout: |
+            patches
+            tests
 
-      - name: Apply Windows tab strip changes
+      - &desktop_patches
+        name: Apply Windows tab strip and memory changes
         shell: pwsh
         run: |
           git apply --whitespace=error ./customizations/patches/windows-tab-strip.patch
           if ($LASTEXITCODE) { throw 'Windows tab strip patch did not apply' }
+          git apply --whitespace=error ./customizations/patches/windows-memory.patch
+          if ($LASTEXITCODE) { throw 'Windows memory patch did not apply' }
           git diff --check
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      - &python_setup
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
 
-      - name: Prepare pinned Rust toolchains and MSVC target
+      - &rust_setup
+        name: Prepare pinned Rust toolchains and MSVC target
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -111,6 +123,38 @@ jobs:
           retention-days: 1
           overwrite: true
 
+  memory-tests:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - *desktop_sources
+      - *customizations
+      - *desktop_patches
+      - *python_setup
+      - *rust_setup
+      - name: Test thumbnail budgets and background tab policy
+        shell: pwsh
+        run: |
+          $cases = @(
+            'tab_pictures::tests::encoded_pressure_evicts_by_size_and_ignores_a_late_decode',
+            'tab_pictures::tests::cold_trimming_keeps_active_and_pending_previews_and_reuses_encoded_bytes',
+            'tab_pictures::tests::only_a_few_decoded_pictures_are_kept',
+            'tab_pictures::tests::every_pane_of_every_split_card_the_switcher_asks_for_stays_decoded',
+            'tab_pictures::tests::a_picture_is_shrunk_to_a_quarter_and_never_wider_than_the_limit',
+            'tab_lifecycle::tests::memory_saver_respects_the_platform_pressure_and_off_switch',
+            'tab_lifecycle::tests::windows_balanced_sleeps_only_cold_excess_tabs_on_the_existing_tick',
+            'tab_lifecycle::tests::only_windows_balanced_caps_optional_restores_and_never_forces_one',
+            'tab_lifecycle::tests::the_budget_stops_at_each_modes_ceiling_so_a_big_mac_no_longer_keeps_a_tab_per_gib',
+            'tab_lifecycle::tests::the_memory_budget_counts_the_whole_footprint_and_rechecks_it_before_sleeping_the_heavy_tab'
+          )
+          cargo test --locked -p ardia-app --target $env:TARGET --lib -- --exact --test-threads=1 @cases | Tee-Object -Variable report
+          if ($LASTEXITCODE -or !($report -like "test result: ok. $($cases.Count) passed*")) { throw 'Expected all memory tests to pass' }
+
   installer:
     needs: build
     runs-on: windows-2025
@@ -132,14 +176,21 @@ jobs:
             /scripts/lib/
             /scripts/windows/
 
+      - *customizations
+
+      - name: Apply bounded uBlock update and snapshot scheduling
+        shell: pwsh
+        run: |
+          git apply --whitespace=error ./customizations/patches/ubo-update.patch
+          if ($LASTEXITCODE) { throw 'uBlock update patch did not apply' }
+          git diff --check
+
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: "24"
           package-manager-cache: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: "3.12"
+      - *python_setup
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -174,6 +225,14 @@ jobs:
             Build = [int]$env:GITHUB_RUN_NUMBER
           }
           & ./scripts/windows/assemble-gpui.ps1 @params
+
+      - name: Test the bundled uBlock update code
+        shell: pwsh
+        run: |
+          $ext = "$env:RUNNER_TEMP/Ardia/Resources/Extensions/ublock"
+          $manifest = Get-Content -Raw -LiteralPath "$ext/manifest.json" | ConvertFrom-Json
+          if ($manifest.version -ne "$($manifest.version_name).54") { throw 'Unexpected uBlock patch revision' }
+          node ./customizations/tests/ubo-update.mjs $ext
 
       - name: Check DLL dependencies
         shell: pwsh

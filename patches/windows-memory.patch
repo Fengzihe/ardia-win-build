@@ -1,0 +1,555 @@
+diff --git a/crates/ardia-app/src/tab_lifecycle.rs b/crates/ardia-app/src/tab_lifecycle.rs
+index 298c72c..9fc7f8e 100644
+--- a/crates/ardia-app/src/tab_lifecycle.rs
++++ b/crates/ardia-app/src/tab_lifecycle.rs
+@@ -14,6 +14,7 @@ use std::sync::{Arc, Weak};
+ use std::time::{Duration, Instant};
+ 
+ use ardia_engine::{BrowserEngine, EngineTabId};
++use ardia_platform::OsKind;
+ use ardia_state::actions::{Action, PageUpdate};
+ use ardia_state::model::{Millis, PageKind};
+ use ardia_state::settings::{BatterySaverWhen, MemorySaverMode, NewTabOpens, OnLaunch, Settings};
+@@ -27,6 +28,7 @@ use parking_lot::{Condvar, Mutex};
+ use serde_json::{Value, json};
+ 
+ use crate::coordinator::AppCoordinator;
++use crate::platform::DESKTOP_OS;
+ use crate::system_state::{MemoryPressure, SystemState, WatchGuard};
+ 
+ use budget::{TabMemory, tabs_to_sleep_within};
+@@ -129,26 +131,21 @@ pub struct SleepPlan {
+ }
+ 
+ pub fn sleep_rules(settings: &Settings, system: Option<&SystemState>) -> Option<SleepRules> {
++    sleep_rules_on(settings, system, DESKTOP_OS)
++}
++
++fn sleep_rules_on(
++    settings: &Settings,
++    system: Option<&SystemState>,
++    os: Option<OsKind>,
++) -> Option<SleepRules> {
+     let system = system.filter(|_| settings.memory_saver)?;
+-    let (floor, ceiling, per_gib, hidden_ms) = match settings.memory_saver_mode {
+-        MemorySaverMode::Moderate => (
+-            sleep_floor(MemorySaverMode::Moderate),
+-            24,
+-            1.0,
+-            60 * MINUTE_MS,
+-        ),
+-        MemorySaverMode::Balanced => (
+-            sleep_floor(MemorySaverMode::Balanced),
+-            14,
+-            0.5,
+-            20 * MINUTE_MS,
+-        ),
+-        MemorySaverMode::Maximum => (
+-            sleep_floor(MemorySaverMode::Maximum),
+-            8,
+-            0.25,
+-            10 * MINUTE_MS,
+-        ),
++    let floor = sleep_floor(settings.memory_saver_mode);
++    let (ceiling, per_gib, hidden_ms) = match settings.memory_saver_mode {
++        MemorySaverMode::Moderate => (24, 1.0, 60 * MINUTE_MS),
++        MemorySaverMode::Balanced if os == Some(OsKind::Windows) => (12, 0.375, 12 * MINUTE_MS),
++        MemorySaverMode::Balanced => (14, 0.5, 20 * MINUTE_MS),
++        MemorySaverMode::Maximum => (8, 0.25, 10 * MINUTE_MS),
+     };
+     let pressured = |pressure_hidden_ms: Millis, every_ms: Millis| SleepRules {
+         tabs: floor,
+@@ -346,6 +343,18 @@ pub fn recent_reload_count(system: &SystemState) -> usize {
+     }
+ }
+ 
++fn launch_reload_count(settings: &Settings, system: &SystemState, os: Option<OsKind>) -> usize {
++    let count = recent_reload_count(system);
++    if os == Some(OsKind::Windows)
++        && settings.memory_saver
++        && settings.memory_saver_mode == MemorySaverMode::Balanced
++    {
++        count.min(1)
++    } else {
++        count
++    }
++}
++
+ pub fn restored_lazily(tab: &Tab) -> bool {
+     !tab.url.is_empty() && tab.page.kind == PageKind::Idle
+ }
+@@ -1172,10 +1181,11 @@ impl AppCoordinator {
+     }
+ 
+     fn recent_tabs_due(&self, launched_at: Millis) -> Vec<TabId> {
+-        let count = self
+-            .system_now()
+-            .map_or(0, |system| recent_reload_count(&system));
++        let Some(system) = self.system_now() else {
++            return Vec::new();
++        };
+         let state = self.shown_state();
++        let count = launch_reload_count(&state.settings, &system, DESKTOP_OS);
+         if count == 0 || state.settings.on_launch() == OnLaunch::KeepTabsUnloaded {
+             return Vec::new();
+         }
+@@ -1196,10 +1206,10 @@ impl AppCoordinator {
+         let Some(system) = self.system_now() else {
+             return;
+         };
+-        if index >= recent_reload_count(&system) {
++        let state = self.store().snapshot();
++        if index >= launch_reload_count(&state.settings, &system, DESKTOP_OS) {
+             return;
+         }
+-        let state = self.store().snapshot();
+         let Some(listed) = state.tab(tab.as_str()) else {
+             return;
+         };
+@@ -2009,12 +2019,16 @@ pub(crate) mod tests {
+     }
+ 
+     #[test]
+-    fn memory_saver_keeps_as_many_tabs_as_the_old_app() {
++    fn memory_saver_respects_the_platform_pressure_and_off_switch() {
+         let mut settings = Settings::default();
+         let rules = sleep_rules(&settings, Some(&system(16))).unwrap();
+         assert_eq!(
+             (rules.tabs, rules.hidden_ms, rules.every_ms),
+-            (8, 20 * MINUTE_MS, MINUTE_MS)
++            if DESKTOP_OS == Some(OsKind::Windows) {
++                (6, 12 * MINUTE_MS, MINUTE_MS)
++            } else {
++                (8, 20 * MINUTE_MS, MINUTE_MS)
++            }
+         );
+         settings.memory_saver_mode = MemorySaverMode::Maximum;
+         let tight = SystemState {
+@@ -2030,6 +2044,60 @@ pub(crate) mod tests {
+         assert!(sleep_rules(&settings, Some(&system(8))).is_none());
+     }
+ 
++    #[test]
++    fn windows_balanced_sleeps_only_cold_excess_tabs_on_the_existing_tick() {
++        let settings = Settings::default();
++        let machine = SystemState {
++            physical_memory: (16 << 30) - (256 << 20),
++            ..system(16)
++        };
++        let rules = sleep_rules_on(&settings, Some(&machine), Some(OsKind::Windows)).unwrap();
++        assert_eq!((rules.tabs, rules.every_ms), (6, MINUTE_MS));
++        let mut awake = ["a", "b", "c", "d", "e", "f"]
++            .map(|id| facts(id, 10))
++            .to_vec();
++        let now = 12 * MINUTE_MS + 5;
++        let plan = tabs_to_sleep(&awake, now + MINUTE_MS, &rules);
++        assert!(plan.sleep.is_empty());
++        awake.push(facts("cold", 5));
++        assert!(tabs_to_sleep(&awake, now - 1, &rules).sleep.is_empty());
++        let plan = tabs_to_sleep(&awake, now, &rules);
++        assert_eq!(plan.sleep, [TabId::new("cold")]);
++        awake.last_mut().unwrap().call = true;
++        assert!(tabs_to_sleep(&awake, now, &rules).sleep.is_empty());
++    }
++
++    #[test]
++    fn only_windows_balanced_caps_optional_restores_and_never_forces_one() {
++        for mode in [
++            MemorySaverMode::Moderate,
++            MemorySaverMode::Balanced,
++            MemorySaverMode::Maximum,
++        ] {
++            for enabled in [false, true] {
++                let settings = Settings {
++                    memory_saver: enabled,
++                    memory_saver_mode: mode,
++                    ..Settings::default()
++                };
++                for os in OsKind::ALL.into_iter().map(Some).chain([None]) {
++                    let capped = enabled
++                        && mode == MemorySaverMode::Balanced
++                        && os == Some(OsKind::Windows);
++                    for (gib, normal) in [(4, 0usize), (8, 1), (16, 3), (32, 4)] {
++                        let expected = if capped { normal.min(1) } else { normal };
++                        assert_eq!(launch_reload_count(&settings, &system(gib), os), expected);
++                    }
++                    let unplugged = SystemState {
++                        on_battery: true,
++                        ..system(16)
++                    };
++                    assert_eq!(launch_reload_count(&settings, &unplugged, os), 0);
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn the_oldest_unseen_tabs_over_the_budget_sleep_first() {
+         let rules = SleepRules {
+@@ -2468,23 +2536,28 @@ pub(crate) mod tests {
+ 
+     #[test]
+     fn the_budget_stops_at_each_modes_ceiling_so_a_big_mac_no_longer_keeps_a_tab_per_gib() {
+-        let tabs = |mode: MemorySaverMode, gib: u64| {
++        let tabs = |mode: MemorySaverMode, gib: u64, os| {
+             let settings = Settings {
+                 memory_saver_mode: mode,
+                 ..Settings::default()
+             };
+-            sleep_rules(&settings, Some(&system(gib))).unwrap().tabs
++            sleep_rules_on(&settings, Some(&system(gib)), os)
++                .unwrap()
++                .tabs
+         };
+         let balanced: Vec<usize> = [8, 16, 24, 32, 64, 128]
+-            .map(|gib| tabs(MemorySaverMode::Balanced, gib))
++            .map(|gib| tabs(MemorySaverMode::Balanced, gib, Some(OsKind::Mac)))
+             .into();
+         assert_eq!(balanced, vec![6, 8, 12, 14, 14, 14]);
++        let windows = [8, 16, 24, 32, 64, 128]
++            .map(|gib| tabs(MemorySaverMode::Balanced, gib, Some(OsKind::Windows)));
++        assert_eq!(windows, [6, 6, 9, 12, 12, 12]);
+         let moderate: Vec<usize> = [8, 16, 24, 32, 64]
+-            .map(|gib| tabs(MemorySaverMode::Moderate, gib))
++            .map(|gib| tabs(MemorySaverMode::Moderate, gib, DESKTOP_OS))
+             .into();
+         assert_eq!(moderate, vec![12, 16, 24, 24, 24]);
+         let maximum: Vec<usize> = [8, 16, 24, 32, 64]
+-            .map(|gib| tabs(MemorySaverMode::Maximum, gib))
++            .map(|gib| tabs(MemorySaverMode::Maximum, gib, DESKTOP_OS))
+             .into();
+         assert_eq!(maximum, vec![4, 4, 6, 8, 8]);
+     }
+@@ -4586,7 +4659,7 @@ pub(crate) mod tests {
+     #[test]
+     fn the_memory_budget_counts_the_whole_footprint_and_rechecks_it_before_sleeping_the_heavy_tab()
+     {
+-        let world = World::new(7);
++        let world = World::new(8);
+         let now = ardia_state::store::now_ms() + 16 * 60 * MINUTE_MS;
+         let mut rows = Vec::new();
+         for (index, tab) in world.hidden.iter().enumerate() {
+@@ -4613,7 +4686,7 @@ pub(crate) mod tests {
+         let task_reads = || reads.swap(0, std::sync::atomic::Ordering::SeqCst);
+         let footprint = |bytes: u64| {
+             let mut bridge = world.app.bridge.lock();
+-            bridge.lifecycle.system = Some(system(16));
++            bridge.lifecycle.system = Some(system(24));
+             bridge.lifecycle.footprint.bytes = Some(bytes);
+         };
+         let sweep = |at: Millis| {
+@@ -4625,7 +4698,8 @@ pub(crate) mod tests {
+         sweep(now);
+         world.pump();
+         assert_eq!(task_reads(), 0);
+-        footprint(4 << 30);
++        let over_budget = (4 << 30) + (1350 << 20);
++        footprint(over_budget);
+         world.engine.gate().hold_services(&["ac_tasks_list"]);
+         sweep(now + SWEEP_EVERY_MS);
+         footprint(1 << 30);
+@@ -4634,7 +4708,7 @@ pub(crate) mod tests {
+         world.pump();
+         assert_eq!(task_reads(), 1);
+         assert!(!world.asleep(&world.hidden[0]));
+-        footprint(4 << 30);
++        footprint(over_budget);
+         sweep(now + 2 * SWEEP_EVERY_MS);
+         world.pump();
+         assert_eq!(task_reads(), 1);
+diff --git a/crates/ardia-app/src/tab_lifecycle/memory_pressure.rs b/crates/ardia-app/src/tab_lifecycle/memory_pressure.rs
+index 4fab27a..921db7d 100644
+--- a/crates/ardia-app/src/tab_lifecycle/memory_pressure.rs
++++ b/crates/ardia-app/src/tab_lifecycle/memory_pressure.rs
+@@ -394,6 +394,14 @@ impl AppCoordinator {
+         } = &mut *bridge;
+         icons.trim_cold(&active_urls, |page_key| page_icons.contains_key(page_key));
+         backdrops.trim_cold(keep_backdrops);
++        let active = shown_or_mounted(&state, &bridge.mounted_viewports);
++        bridge.tab_pictures.trim_cold(&active, aggressive);
++        bridge.tab_pictures.release_unpainted(!state.windows.is_empty());
++        let retired = bridge.tab_pictures.has_retired();
++        drop(bridge);
++        if retired {
++            self.signal.emit(ardia_ui::host_data::HostTopics::PICTURES);
++        }
+     }
+ 
+     pub(super) fn run_memory_trim_with_guard(&self, guard: Option<TrimPendingGuard>) {
+diff --git a/crates/ardia-app/src/tab_pictures.rs b/crates/ardia-app/src/tab_pictures.rs
+index 3e356f0..7bb7019 100644
+--- a/crates/ardia-app/src/tab_pictures.rs
++++ b/crates/ardia-app/src/tab_pictures.rs
+@@ -1,6 +1,6 @@
+ mod capture;
+ 
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::sync::Arc;
+ 
+ use ardia_state::{BrowserState, TabId};
+@@ -17,6 +17,12 @@ pub const DECODED_KEEP: usize =
+ pub const PICTURE_SCALE: f64 = 0.25;
+ pub const PICTURE_QUALITY: u8 = 70;
+ pub const PICTURE_MAX_WIDTH: u32 = 480;
++const PICTURE_MAX_HEIGHT: u32 = 360;
++const ENCODED_BUDGET: usize = 12 << 20;
++const DECODED_BUDGET: usize = 24 << 20;
++const _: () = assert!(
++    DECODED_KEEP * PICTURE_MAX_WIDTH as usize * PICTURE_MAX_HEIGHT as usize * 4 <= DECODED_BUDGET
++);
+ 
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ pub enum PictureFit {
+@@ -37,6 +43,12 @@ struct Shown {
+     used: u64,
+ }
+ 
++impl Shown {
++    fn bytes(&self) -> usize {
++        self.image.as_bytes(0).unwrap_or_default().len()
++    }
++}
++
+ struct Kept {
+     capture: u64,
+     bytes: Option<Arc<[u8]>>,
+@@ -95,6 +107,9 @@ impl TabPictures {
+     pub fn keep_fitted_bytes(&mut self, tab: TabId, bytes: Vec<u8>, fit: PictureFit) -> u64 {
+         self.taken += 1;
+         let capture = self.taken;
++        if bytes.len() > ENCODED_BUDGET {
++            return capture;
++        }
+         let bytes: Arc<[u8]> = bytes.into();
+         match self.pictures.get_mut(&tab) {
+             Some(kept) => {
+@@ -116,18 +131,29 @@ impl TabPictures {
+                 );
+             }
+         }
+-        while self.pictures.len() > KEEP {
++        self.trim_encoded(ENCODED_BUDGET, |_, kept| kept.capture == capture);
++        capture
++    }
++
++    fn trim_encoded(&mut self, budget: usize, protect: impl Fn(&TabId, &Kept) -> bool) {
++        let mut bytes: usize = self
++            .pictures
++            .values()
++            .filter_map(|kept| kept.bytes.as_ref())
++            .map(|data| data.len())
++            .sum();
++        while self.pictures.len() > KEEP || bytes > budget {
+             let oldest = self
+                 .pictures
+                 .iter()
++                .filter(|(_, kept)| self.pictures.len() > KEEP || kept.bytes.is_some())
++                .filter(|(tab, kept)| !protect(tab, kept))
+                 .min_by_key(|(_, kept)| kept.capture)
+-                .map(|(tab, _)| tab.clone());
+-            match oldest {
+-                Some(tab) => self.forget(&tab),
+-                None => break,
+-            }
++                .map(|(tab, kept)| (tab.clone(), kept.bytes.as_ref().map_or(0, |data| data.len())));
++            let Some((tab, size)) = oldest else { break };
++            bytes -= size;
++            self.forget(&tab);
+         }
+-        capture
+     }
+ 
+     pub fn wanted(&mut self, tab: &TabId) -> (Option<Arc<RenderImage>>, Option<DecodeJob>) {
+@@ -193,16 +219,22 @@ impl TabPictures {
+         if let Some(replaced) = replaced {
+             self.retired.push(replaced.image);
+         }
+-        self.keep_decoded_within_bounds(tab);
++        self.trim_decoded(DECODED_BUDGET, |id, _| id == tab);
+         true
+     }
+ 
+-    fn keep_decoded_within_bounds(&mut self, newest: &TabId) {
+-        while self.decoded_len() > DECODED_KEEP {
++    fn trim_decoded(&mut self, budget: usize, protect: impl Fn(&TabId, &Kept) -> bool) {
++        let mut bytes: usize = self
++            .pictures
++            .values()
++            .filter_map(|kept| kept.shown.as_ref())
++            .map(Shown::bytes)
++            .sum();
++        while self.decoded_len() > DECODED_KEEP || bytes > budget {
+             let least_used = self
+                 .pictures
+                 .iter()
+-                .filter(|(tab, _)| *tab != newest)
++                .filter(|(tab, kept)| !protect(tab, kept))
+                 .filter_map(|(tab, kept)| kept.shown.as_ref().map(|shown| (tab, shown.used)))
+                 .min_by_key(|(_, used)| *used)
+                 .map(|(tab, _)| tab.clone());
+@@ -213,6 +245,7 @@ impl TabPictures {
+                 break;
+             };
+             if let Some(shown) = kept.shown.take() {
++                bytes -= shown.bytes();
+                 self.retired.push(shown.image);
+             }
+             if kept.bytes.is_none() {
+@@ -221,6 +254,17 @@ impl TabPictures {
+         }
+     }
+ 
++    pub(crate) fn trim_cold(&mut self, active: &HashSet<TabId>, aggressive: bool) {
++        let protect = |tab: &TabId, kept: &Kept| {
++            active.contains(tab) || kept.decoding.is_some() || kept.refresh_deferred
++        };
++        if aggressive {
++            self.trim_encoded(ENCODED_BUDGET / 3, protect);
++        }
++        let target = if aggressive { 2 << 20 } else { 6 << 20 };
++        self.trim_decoded(target, |tab, kept| protect(tab, kept) || kept.bytes.is_none());
++    }
++
+     fn forget(&mut self, tab: &TabId) {
+         if let Some(shown) = self.pictures.remove(tab).and_then(|kept| kept.shown) {
+             self.retired.push(shown.image);
+@@ -296,18 +340,24 @@ pub fn capture_params() -> Value {
+ }
+ 
+ pub fn shrunk(image: image::RgbaImage) -> image::RgbaImage {
++    fitted_pixels(image::DynamicImage::ImageRgba8(image), PictureFit::Shrink)
++}
++
++fn fitted_pixels(image: image::DynamicImage, fit: PictureFit) -> image::RgbaImage {
+     let (width, height) = (image.width(), image.height());
+-    let scale = PICTURE_SCALE.min(f64::from(PICTURE_MAX_WIDTH) / f64::from(width.max(1)));
++    let scale = match fit {
++        PictureFit::Shrink => PICTURE_SCALE,
++        PictureFit::Cap => 1.0,
++    }
++    .min(f64::from(PICTURE_MAX_WIDTH) / f64::from(width.max(1)))
++    .min(f64::from(PICTURE_MAX_HEIGHT) / f64::from(height.max(1)));
+     let to = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
+-    if to(width) >= width {
+-        return image;
+-    }
+-    image::imageops::resize(
+-        &image,
+-        to(width),
+-        to(height),
+-        image::imageops::FilterType::Triangle,
+-    )
++    if to(width) == width && to(height) == height {
++        return image.into_rgba8();
++    }
++    image
++        .resize_exact(to(width), to(height), image::imageops::FilterType::Triangle)
++        .into_rgba8()
+ }
+ 
+ pub fn picture_bytes(reply: &Value) -> Option<Vec<u8>> {
+@@ -319,32 +369,18 @@ pub fn picture_bytes(reply: &Value) -> Option<Vec<u8>> {
+ }
+ 
+ pub fn capped(image: image::RgbaImage) -> image::RgbaImage {
+-    let (width, height) = (image.width(), image.height());
+-    if width <= PICTURE_MAX_WIDTH {
+-        return image;
+-    }
+-    let scale = f64::from(PICTURE_MAX_WIDTH) / f64::from(width);
+-    let to_height = ((f64::from(height) * scale).round() as u32).max(1);
+-    image::imageops::resize(
+-        &image,
+-        PICTURE_MAX_WIDTH,
+-        to_height,
+-        image::imageops::FilterType::Triangle,
+-    )
++    fitted_pixels(image::DynamicImage::ImageRgba8(image), PictureFit::Cap)
+ }
+ 
+ pub fn picture_fitted(bytes: &[u8], fit: PictureFit) -> Option<Arc<RenderImage>> {
+     if let Some(bgra) = crate::platform::decode_thumbnail_bgra(bytes, fit) {
+-        return Some(Arc::new(RenderImage::new([image::Frame::new(bgra)])));
++        return Some(Arc::new(RenderImage::new([image::Frame::new(capped(bgra))])));
+     }
+-    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
++    let image = image::load_from_memory(bytes).ok()?;
+     if image.width() == 0 || image.height() == 0 {
+         return None;
+     }
+-    let image = match fit {
+-        PictureFit::Shrink => shrunk(image),
+-        PictureFit::Cap => capped(image),
+-    };
++    let image = fitted_pixels(image, fit);
+     Some(Arc::new(RenderImage::new([image::Frame::new(
+         ardia_ui::content::drag_card::bgra_from_rgba(image),
+     )])))
+@@ -598,6 +634,55 @@ mod tests {
+         assert_eq!(pictures.take_retired().len(), 1, "the oldest is evicted");
+     }
+ 
++    #[test]
++    fn encoded_pressure_evicts_by_size_and_ignores_a_late_decode() {
++        let mut pictures = TabPictures::default();
++        let old = TabId::new("old");
++        let pending = TabId::new("pending");
++        let fresh = TabId::new("fresh");
++        pictures.keep_bytes(old.clone(), vec![0; 8]);
++        let shown = shown_now(&mut pictures, &old);
++        pictures.keep_bytes(pending.clone(), vec![0; 8]);
++        let job = pictures.wanted(&pending).1.expect("pending decode");
++        pictures.keep_bytes(fresh.clone(), vec![0; 8]);
++        pictures.trim_encoded(8, |_, _| false);
++        assert_eq!(pictures.len(), 1);
++        assert!(has_bytes(&mut pictures, &fresh));
++        let retired = pictures.take_retired();
++        assert_eq!(retired.len(), 1);
++        assert!(Arc::ptr_eq(&retired[0], &shown));
++        pictures.keep_bytes(pending.clone(), jpeg());
++        let replacement = pictures.wanted(&pending).1.expect("new decode");
++        assert!(!pictures.decoded(&pending, job.capture, Some(picture())));
++        assert!(pictures.wanted(&pending).1.is_none());
++        assert!(pictures.decoded(&pending, replacement.capture, Some(picture())));
++    }
++
++    #[test]
++    fn cold_trimming_keeps_active_and_pending_previews_and_reuses_encoded_bytes() {
++        let mut pictures = TabPictures::default();
++        let tabs = ["active", "pending", "old", "recent"].map(TabId::new);
++        for tab in &tabs {
++            let capture = pictures.keep_bytes(tab.clone(), jpeg());
++            let image = Arc::new(RenderImage::new([image::Frame::new(
++                image::RgbaImage::new(PICTURE_MAX_WIDTH, PICTURE_MAX_HEIGHT),
++            )]));
++            assert!(pictures.decoded(tab, capture, Some(image)));
++        }
++        pictures.keep_bytes(tabs[1].clone(), jpeg());
++        let pending = pictures.wanted(&tabs[1]).1.expect("pending decode");
++        let active = HashSet::from([tabs[0].clone()]);
++        pictures.trim_cold(&active, false);
++        assert!(!pictures.has_retired());
++        pictures.trim_cold(&active, true);
++        assert_eq!(pictures.take_retired().len(), 1);
++        assert!(pictures.wanted(&tabs[0]).0.is_some());
++        assert!(pictures.wanted(&tabs[1]).0.is_some());
++        assert!(pictures.wanted(&tabs[2]).1.is_some());
++        assert!(pictures.wanted(&tabs[3]).0.is_some());
++        assert!(pictures.decoded(&tabs[1], pending.capture, Some(picture())));
++    }
++
+     #[test]
+     fn only_a_few_decoded_pictures_are_kept() {
+         let mut pictures = TabPictures::default();
+@@ -678,6 +763,10 @@ mod tests {
+         assert_eq!((retina.width(), retina.height()), (PICTURE_MAX_WIDTH, 300));
+         let tiny = shrunk(image::RgbaImage::new(3, 2));
+         assert_eq!((tiny.width(), tiny.height()), (1, 1));
++        let tall = shrunk(image::RgbaImage::new(240, 2400));
++        assert_eq!((tall.width(), tall.height()), (36, PICTURE_MAX_HEIGHT));
++        let narrow = capped(image::RgbaImage::new(1, 1000));
++        assert_eq!((narrow.width(), narrow.height()), (1, PICTURE_MAX_HEIGHT));
+         let webkit = capped(image::RgbaImage::new(680, 425));
+         assert_eq!((webkit.width(), webkit.height()), (PICTURE_MAX_WIDTH, 300));
+         let small = capped(image::RgbaImage::new(400, 250));

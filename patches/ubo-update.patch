@@ -1,0 +1,123 @@
+diff --git a/crates/ardia-app/resources/ubo.sh b/crates/ardia-app/resources/ubo.sh
+index cd47af2..c2985bd 100755
+--- a/crates/ardia-app/resources/ubo.sh
++++ b/crates/ardia-app/resources/ubo.sh
+@@ -8,7 +8,7 @@ UBO_VERSION="1.77.4-5"
+ UBO_ASSET_ID="850907705"
+ UBO_SHA256="68c7014112b227071e2c754e3fe840d6f6c224b487584227abd6e2a4aba749da"
+ UBO_KEY="MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyqQYDhKkM6NlQjOgb11DpHQHsqvK4IMPDIDhvmR47JDGOrf/UyI6+wmx9MfMuqzUBFigip+57UUr+mWoWtI4eNga1zKb8wEphTDmm0Oo0NHInSlN5t8FmUEPjJ0WVf+CiwA3ucf32OAe+1akOLtMAgHqe4jax7k/b69miKDz3gvi7lEPmP+H4XDoQ3dOSgEHyjyP4Nf7QgPPrvK2zkB+8q17T0w2bTApETDDkr45K563pxBqb7i9JmYPP+sXQEB8qDevA5BlPAYBAINFZPOO+SOPpMUguOSA/eb1mjNcfLMGwJs1Zn5ejxqT3RgceqjrN86AgpQvCVeqFtcal/LZFwIDAQAB"
+-UBO_PATCH="53"
++UBO_PATCH="54"
+ ubo="$vendor/ubo"
+ stamp="$UBO_VERSION-$UBO_PATCH"
+ py="$(command -v python3 || command -v python)"
+@@ -1358,6 +1358,109 @@ patch("js/storage.js",
+       "            ubolog(reason);\n"
+       "        }\n"
+       "        ubolog('Filtering engine selfie not available');\n")
++patch("js/assets.js",
++      "assets.isUpdating = function() {",
++      """assets.ardiaUpdateInProgress = () => updaterStatus !== undefined;
++
++assets.isUpdating = function() {""")
++patch("js/assets.js",
++      "        worker.onmessage = ev => {",
++      """        let queue = toHardUpdate;
++        const pump = () => {
++            while ( pendingOps < 2 && queue.length !== 0 ) {
++                worker.postMessage(queue.shift());
++                pendingOps += 1;
++            }
++        };
++        worker.onmessage = async ev => {""")
++patch("js/assets.js",
++      """                while ( toHardUpdate.length !== 0 ) {
++                    const assetDetails = toHardUpdate.shift();
++                    assetDetails.fetch = true;
++                    worker.postMessage(assetDetails);
++                    pendingOps += 1;
++                }""",
++      "                pump();")
++patch("js/assets.js",
++      """                assetCacheWrite(data.assetKey, data.text, {
++                    resourceTime: metadata.lastModified || 0,
++                });
++                metadata.diffUpdated = true;
++                assetCacheSetDetails(data.assetKey, metadata);
++                updaterUpdated.push(data.assetKey);""",
++      """                try {
++                    await assetCacheWrite(data.assetKey, data.text, {
++                        resourceTime: metadata.lastModified || 0,
++                    });
++                    metadata.diffUpdated = true;
++                    assetCacheSetDetails(data.assetKey, metadata);
++                    updaterUpdated.push(data.assetKey);
++                } catch (reason) {
++                    ubolog(reason);
++                }""")
++patch("js/assets.js",
++      "            if ( pendingOps === 0 && toSoftUpdate.length !== 0 ) {",
++      "            if ( pendingOps === 0 && queue.length === 0 && toSoftUpdate.length !== 0 ) {")
++patch("js/assets.js",
++      """                while ( toSoftUpdate.length !== 0 ) {
++                    worker.postMessage(toSoftUpdate.shift());
++                    pendingOps += 1;
++                }
++            }
++            if ( pendingOps !== 0 ) { return; }""",
++      """                queue = toSoftUpdate;
++            }
++            pump();
++            if ( pendingOps !== 0 ) { return; }""")
++patch("js/storage.js",
++      "        const toLoad = [];",
++      "        const listKeys = [];")
++patch("js/storage.js",
++      """            toLoad.push(
++                µb.getCompiledFilterList(assetKey).then(details => {""",
++      """            listKeys.push(assetKey);
++        }
++        const loadNext = async () => {
++            while ( listKeys.length !== 0 ) {
++                const assetKey = listKeys.shift();
++                await µb.getCompiledFilterList(assetKey).then(details => {""")
++patch("js/storage.js",
++      """                    missingListKeys.push(assetKey);
++                    ubolog(reason);
++                })
++            );
++        }""",
++      """                    missingListKeys.push(assetKey);
++                    ubolog(reason);
++                });
++            }
++        };
++        const length = µb.readyToFilter ? Math.min(2, listKeys.length) : listKeys.length;
++        const toLoad = Array.from({ length }, loadNext);""")
++patch("js/storage.js",
++      "    io.toCache(compiledPath, compiledContent);",
++      """    if ( this.readyToFilter ) {
++        await io.toCache(compiledPath, compiledContent).catch(reason => ubolog(reason));
++    } else {
++        io.toCache(compiledPath, compiledContent);
++    }""")
++patch("js/storage.js",
++      "        if ( µb.ardiaBuiltFrom === undefined ) { return; }",
++      """        if ( µb.ardiaBuiltFrom === undefined ) { return; }
++        if ( io.ardiaUpdateInProgress() ) { return; }""")
++patch("js/storage.js",
++      "        vAPI.alarms.create('createSelfie', {",
++      """        if ( io.ardiaUpdateInProgress() ) { return; }
++        vAPI.alarms.create('createSelfie', {""")
++patch("js/storage.js",
++      """            this.loadFilterLists();
++        }
++        this.scheduleAssetUpdater();""",
++      """            this.loadFilterLists();
++        } else if ( this.selfieIsInvalid ) {
++            this.selfieManager.destroy();
++        }
++        this.scheduleAssetUpdater();""")
+ PY
+   [ -d "$ubo/ext" ] && mv "$ubo/ext" "$ubo/ext.old"
+   mv "$ubo/ext.new" "$ubo/ext"
